@@ -1,10 +1,12 @@
 # encoding: BINARY
 
+require 'mqtt/packet/properties'
+
 module MQTT
   # Class representing a MQTT Packet
   # Performs binary encoding and decoding of headers
   class Packet
-    # The version number of the MQTT protocol to use (default 3.1.0)
+    # The version number of the MQTT protocol to use (default 3.1.1)
     attr_accessor :version
 
     # Identifier to link related control packets together
@@ -13,22 +15,24 @@ module MQTT
     # Array of 4 bits in the fixed header
     attr_accessor :flags
 
+    # MQTT 5.0 properties hash (symbol keys, e.g. :session_expiry_interval)
+    attr_accessor :properties
+
     # The length of the parsed packet body
     attr_reader :body_length
 
     # Default attribute values
     ATTR_DEFAULTS = {
-      :version => '3.1.0',
+      :version => '3.1.1',
       :id => 0,
-      :body_length => nil
+      :body_length => nil,
+      :properties => {}
     }
 
-    # Read in a packet from a socket
-    def self.read(socket)
+    # Read in a packet from a socket, optionally specifying the protocol version
+    def self.read(socket, version: '3.1.1')
       # Read in the packet header and create a new packet object
-      packet = create_from_header(
-        read_byte(socket)
-      )
+      packet = create_from_header(read_byte(socket), version: version)
       packet.validate_flags
 
       # Read in the packet length
@@ -54,15 +58,15 @@ module MQTT
     end
 
     # Parse buffer into new packet object
-    def self.parse(buffer)
-      packet = parse_header(buffer)
+    def self.parse(buffer, version: '3.1.1')
+      packet = parse_header(buffer, version: version)
       packet.parse_body(buffer)
       packet
     end
 
     # Parse the header and create a new packet object of the correct type
     # The header is removed from the buffer passed into this function
-    def self.parse_header(buffer)
+    def self.parse_header(buffer, version: '3.1.1')
       # Check that the packet is a long as the minimum packet size
       if buffer.bytesize < 2
         raise ProtocolException, 'Invalid packet: less than 2 bytes long'
@@ -70,7 +74,7 @@ module MQTT
 
       # Create a new packet object
       bytes = buffer.unpack('C5')
-      packet = create_from_header(bytes.first)
+      packet = create_from_header(bytes.first, version: version)
       packet.validate_flags
 
       # Parse the packet length
@@ -100,7 +104,7 @@ module MQTT
     end
 
     # Create a new packet object from the first byte of a MQTT packet
-    def self.create_from_header(byte)
+    def self.create_from_header(byte, version: '3.1.1')
       # Work out the class
       type_id = ((byte & 0xF0) >> 4)
       packet_class = MQTT::PACKET_TYPES[type_id]
@@ -112,13 +116,14 @@ module MQTT
       flags = (0..3).map { |i| byte & (2**i) != 0 }
 
       # Create a new packet object
-      packet_class.new(:flags => flags)
+      packet_class.new(:flags => flags, :version => version)
     end
 
     # Create a new empty packet
     def initialize(args = {})
       # We must set flags before the other values
       @flags = [false, false, false, false]
+      @properties = {}
       update_attributes(ATTR_DEFAULTS.merge(args))
     end
 
@@ -156,6 +161,16 @@ module MQTT
     # Set the length of the packet body
     def body_length=(arg)
       @body_length = arg.to_i
+    end
+
+    # Set the MQTT 5 properties hash
+    def properties=(arg)
+      @properties = arg || {}
+    end
+
+    # Returns true if this is a MQTT v5.0 packet
+    def v5?
+      @version == '5.0'
     end
 
     # Parse the body (variable header and payload) of a packet
@@ -243,6 +258,11 @@ module MQTT
       [val.to_i].pack('n')
     end
 
+    # Encode a 32-bit unsigned integer and return it
+    def encode_long(val)
+      [val.to_i].pack('N')
+    end
+
     # Encode a UTF-8 string and return it
     # (preceded by the length of the string)
     def encode_string(str)
@@ -278,8 +298,20 @@ module MQTT
     def shift_string(buffer)
       len = shift_short(buffer)
       str = shift_data(buffer, len)
-      # Strings in MQTT v3.1 are all UTF-8
+      # Strings in MQTT are all UTF-8
       str.force_encoding('UTF-8')
+    end
+
+    # Encode MQTT 5 properties block; returns empty length prefix if not v5 or no properties
+    def encode_properties(props = @properties)
+      return '' unless v5?
+      MQTT::Packet::Properties.encode(props || {})
+    end
+
+    # Decode MQTT 5 properties block from buffer (mutates buffer)
+    def decode_properties(buffer)
+      return {} unless v5?
+      MQTT::Packet::Properties.decode(buffer)
     end
 
     ## PACKET SUBCLASSES ##
@@ -351,6 +383,7 @@ module MQTT
         end
         body += encode_string(@topic)
         body += encode_short(@id) unless qos.zero?
+        body += encode_properties
         body += payload.to_s.dup.force_encoding('ASCII-8BIT')
         body
       end
@@ -360,6 +393,7 @@ module MQTT
         super(buffer)
         @topic = shift_string(buffer)
         @id = shift_short(buffer) unless qos.zero?
+        @properties = decode_properties(buffer)
         @payload = buffer
       end
 
@@ -404,7 +438,8 @@ module MQTT
       # The client identifier string
       attr_accessor :client_id
 
-      # Set to false to keep a persistent session with the server
+      # Set to false to keep a persistent session with the server (v3.1.x)
+      # In MQTT 5, this is renamed clean_start
       attr_accessor :clean_session
 
       # Period the server should keep connection open for between pings
@@ -428,6 +463,9 @@ module MQTT
       # The password for authenticating with the server
       attr_accessor :password
 
+      # MQTT 5: Will properties (separate from connection properties)
+      attr_accessor :will_properties
+
       # Default attribute values
       ATTR_DEFAULTS = {
         :client_id => nil,
@@ -438,8 +476,13 @@ module MQTT
         :will_retain => false,
         :will_payload => '',
         :username => nil,
-        :password => nil
+        :password => nil,
+        :will_properties => {}
       }
+
+      # In MQTT 5, clean_session is called clean_start
+      alias clean_start  clean_session
+      alias clean_start= clean_session=
 
       # Create a new Client Connect packet
       def initialize(args = {})
@@ -451,6 +494,9 @@ module MQTT
         elsif version == '3.1.1'
           self.protocol_name ||= 'MQTT'
           self.protocol_level ||= 0x04
+        elsif version == '5.0'
+          self.protocol_name ||= 'MQTT'
+          self.protocol_level ||= 0x05
         else
           raise ArgumentError, "Unsupported protocol version: #{version}"
         end
@@ -483,10 +529,17 @@ module MQTT
         body += encode_bytes(@connect_flags)
 
         body += encode_short(@keep_alive)
-        body += encode_string(@client_id)
+
+        # MQTT 5: connection properties after keep_alive
+        body += encode_properties if v5?
+
+        # Payload
+        body += encode_string(@client_id.to_s)
+
         unless will_topic.nil?
+          # MQTT 5: will properties before will topic
+          body += encode_properties(@will_properties || {}) if v5?
           body += encode_string(@will_topic)
-          # The MQTT v3.1 specification says that the payload is a UTF-8 string
           body += encode_string(@will_payload)
         end
         body += encode_string(@username) unless @username.nil?
@@ -503,6 +556,8 @@ module MQTT
           @version = '3.1.0'
         elsif @protocol_name == 'MQTT' && @protocol_level == 4
           @version = '3.1.1'
+        elsif @protocol_name == 'MQTT' && @protocol_level == 5
+          @version = '5.0'
         else
           raise ProtocolException, "Unsupported protocol: #{@protocol_name}/#{@protocol_level}"
         end
@@ -510,13 +565,18 @@ module MQTT
         @connect_flags = shift_byte(buffer)
         @clean_session = ((@connect_flags & 0x02) >> 1) == 0x01
         @keep_alive = shift_short(buffer)
+
+        # MQTT 5: connection properties
+        @properties = decode_properties(buffer) if v5?
+
         @client_id = shift_string(buffer)
         if ((@connect_flags & 0x04) >> 2) == 0x01
           # Last Will and Testament
           @will_qos = ((@connect_flags & 0x18) >> 3)
           @will_retain = ((@connect_flags & 0x20) >> 5) == 0x01
+          # MQTT 5: will properties before will topic
+          @will_properties = decode_properties(buffer) if v5?
           @will_topic = shift_string(buffer)
-          # The MQTT v3.1 specification says that the payload is a UTF-8 string
           @will_payload = shift_string(buffer)
         end
         if ((@connect_flags & 0x80) >> 7) == 0x01 && buffer.bytesize > 0
@@ -556,11 +616,40 @@ module MQTT
       # Session Present flag
       attr_accessor :session_present
 
-      # The return code (defaults to 0 for connection accepted)
+      # The return code (MQTT 3.x, defaults to 0 for connection accepted)
       attr_accessor :return_code
 
+      # MQTT 5: Reason code (replaces return_code semantics)
+      attr_accessor :reason_code
+
+      # MQTT 5 reason codes
+      REASON_CODES = {
+        0x00 => 'Success',
+        0x80 => 'Unspecified error',
+        0x81 => 'Malformed packet',
+        0x82 => 'Protocol error',
+        0x83 => 'Implementation specific error',
+        0x84 => 'Unsupported protocol version',
+        0x85 => 'Client identifier not valid',
+        0x86 => 'Bad user name or password',
+        0x87 => 'Not authorized',
+        0x88 => 'Server unavailable',
+        0x89 => 'Server busy',
+        0x8A => 'Banned',
+        0x8C => 'Bad authentication method',
+        0x90 => 'Topic name invalid',
+        0x95 => 'Packet too large',
+        0x97 => 'Quota exceeded',
+        0x99 => 'Payload format invalid',
+        0x9A => 'Retain not supported',
+        0x9B => 'QoS not supported',
+        0x9C => 'Use another server',
+        0x9D => 'Server moved',
+        0x9F => 'Connection rate exceeded'
+      }.freeze
+
       # Default attribute values
-      ATTR_DEFAULTS = { :return_code => 0x00 }
+      ATTR_DEFAULTS = { :return_code => 0x00, :reason_code => 0x00 }
 
       # Create a new Client Connect packet
       def initialize(args = {})
@@ -579,31 +668,38 @@ module MQTT
         @connack_flags[0] = arg.is_a?(Integer) ? (arg == 0x1) : arg
       end
 
-      # Get a string message corresponding to a return code
+      # Get a string message corresponding to a return code (v3.x) or reason code (v5)
       def return_msg
-        case return_code
-        when 0x00
-          'Connection Accepted'
-        when 0x01
-          'Connection refused: unacceptable protocol version'
-        when 0x02
-          'Connection refused: client identifier rejected'
-        when 0x03
-          'Connection refused: server unavailable'
-        when 0x04
-          'Connection refused: bad user name or password'
-        when 0x05
-          'Connection refused: not authorised'
+        if v5?
+          REASON_CODES[reason_code] || "Connection refused: reason code 0x%02X" % reason_code
         else
-          "Connection refused: error code #{return_code}"
+          case return_code
+          when 0x00 then 'Connection Accepted'
+          when 0x01 then 'Connection refused: unacceptable protocol version'
+          when 0x02 then 'Connection refused: client identifier rejected'
+          when 0x03 then 'Connection refused: server unavailable'
+          when 0x04 then 'Connection refused: bad user name or password'
+          when 0x05 then 'Connection refused: not authorised'
+          else "Connection refused: error code #{return_code}"
+          end
         end
+      end
+
+      # Returns the effective connection result code (normalised across v3/v5)
+      def success?
+        v5? ? reason_code == 0x00 : return_code == 0x00
       end
 
       # Get serialisation of packet's body
       def encode_body
         body = ''
         body += encode_bits(@connack_flags)
-        body += encode_bytes(@return_code.to_i)
+        if v5?
+          body += encode_bytes(@reason_code.to_i)
+          body += encode_properties
+        else
+          body += encode_bytes(@return_code.to_i)
+        end
         body
       end
 
@@ -614,32 +710,98 @@ module MQTT
         unless @connack_flags[1, 7] == [false, false, false, false, false, false, false]
           raise ProtocolException, 'Invalid flags in Connack variable header'
         end
-        @return_code = shift_byte(buffer)
 
-        return if buffer.empty?
-        raise ProtocolException, 'Extra bytes at end of Connect Acknowledgment packet'
+        if v5?
+          @reason_code = shift_byte(buffer)
+          @return_code = @reason_code
+          @properties = decode_properties(buffer)
+        else
+          @return_code = shift_byte(buffer)
+          @reason_code = @return_code
+          return if buffer.empty?
+          raise ProtocolException, 'Extra bytes at end of Connect Acknowledgment packet'
+        end
       end
 
       # Returns a human readable string, summarising the properties of the packet
       def inspect
-        "\#<#{self.class}: 0x%2.2X>" % return_code
+        code = v5? ? @reason_code : @return_code
+        "\#<#{self.class}: 0x%2.2X>" % code
+      end
+    end
+
+    # Mixin for MQTT 5 ACK packets that carry a reason_code + properties
+    # (Puback, Pubrec, Pubrel, Pubcomp)
+    module AckWithReasonCode
+      PUBACK_REASON_CODES = {
+        0x00 => 'Success',
+        0x10 => 'No matching subscribers',
+        0x80 => 'Unspecified error',
+        0x83 => 'Implementation specific error',
+        0x87 => 'Not authorized',
+        0x90 => 'Topic name invalid',
+        0x91 => 'Packet identifier in use',
+        0x97 => 'Quota exceeded',
+        0x99 => 'Payload format invalid'
+      }.freeze
+
+      PUBREC_REASON_CODES = PUBACK_REASON_CODES.freeze
+
+      PUBREL_REASON_CODES = {
+        0x00 => 'Success',
+        0x92 => 'Packet identifier not found'
+      }.freeze
+
+      PUBCOMP_REASON_CODES = PUBREL_REASON_CODES.freeze
+
+      def self.included(base)
+        base.instance_eval do
+          attr_accessor :reason_code
+        end
+      end
+
+      def encode_body_with_reason_code
+        body = encode_short(@id)
+        if v5?
+          # Reason code + properties MAY be omitted if reason_code == 0x00 and no properties
+          if @reason_code.to_i != 0x00 || !(@properties.nil? || @properties.empty?)
+            body += encode_bytes(@reason_code.to_i)
+            body += encode_properties
+          end
+        end
+        body
+      end
+
+      def parse_body_with_reason_code(buffer, packet_name)
+        @id = shift_short(buffer)
+        if v5?
+          if buffer.empty?
+            @reason_code = 0x00
+            @properties = {}
+          else
+            @reason_code = shift_byte(buffer)
+            @properties = decode_properties(buffer)
+          end
+        else
+          return if buffer.empty?
+          raise ProtocolException, "Extra bytes at end of #{packet_name} packet"
+        end
       end
     end
 
     # Class representing an MQTT Publish Acknowledgment packet
     class Puback < MQTT::Packet
+      include AckWithReasonCode
+
       # Get serialisation of packet's body
       def encode_body
-        encode_short(@id)
+        encode_body_with_reason_code
       end
 
       # Parse the body (variable header and payload) of a packet
       def parse_body(buffer)
         super(buffer)
-        @id = shift_short(buffer)
-
-        return if buffer.empty?
-        raise ProtocolException, 'Extra bytes at end of Publish Acknowledgment packet'
+        parse_body_with_reason_code(buffer, 'Publish Acknowledgment')
       end
 
       # Returns a human readable string, summarising the properties of the packet
@@ -650,18 +812,17 @@ module MQTT
 
     # Class representing an MQTT Publish Received packet
     class Pubrec < MQTT::Packet
+      include AckWithReasonCode
+
       # Get serialisation of packet's body
       def encode_body
-        encode_short(@id)
+        encode_body_with_reason_code
       end
 
       # Parse the body (variable header and payload) of a packet
       def parse_body(buffer)
         super(buffer)
-        @id = shift_short(buffer)
-
-        return if buffer.empty?
-        raise ProtocolException, 'Extra bytes at end of Publish Received packet'
+        parse_body_with_reason_code(buffer, 'Publish Received')
       end
 
       # Returns a human readable string, summarising the properties of the packet
@@ -672,6 +833,8 @@ module MQTT
 
     # Class representing an MQTT Publish Release packet
     class Pubrel < MQTT::Packet
+      include AckWithReasonCode
+
       # Default attribute values
       ATTR_DEFAULTS = {
         :flags => [false, true, false, false]
@@ -684,16 +847,13 @@ module MQTT
 
       # Get serialisation of packet's body
       def encode_body
-        encode_short(@id)
+        encode_body_with_reason_code
       end
 
       # Parse the body (variable header and payload) of a packet
       def parse_body(buffer)
         super(buffer)
-        @id = shift_short(buffer)
-
-        return if buffer.empty?
-        raise ProtocolException, 'Extra bytes at end of Publish Release packet'
+        parse_body_with_reason_code(buffer, 'Publish Release')
       end
 
       # Check that fixed header flags are valid for this packet type
@@ -711,18 +871,17 @@ module MQTT
 
     # Class representing an MQTT Publish Complete packet
     class Pubcomp < MQTT::Packet
+      include AckWithReasonCode
+
       # Get serialisation of packet's body
       def encode_body
-        encode_short(@id)
+        encode_body_with_reason_code
       end
 
       # Parse the body (variable header and payload) of a packet
       def parse_body(buffer)
         super(buffer)
-        @id = shift_short(buffer)
-
-        return if buffer.empty?
-        raise ProtocolException, 'Extra bytes at end of Publish Complete packet'
+        parse_body_with_reason_code(buffer, 'Publish Complete')
       end
 
       # Returns a human readable string, summarising the properties of the packet
@@ -734,6 +893,7 @@ module MQTT
     # Class representing an MQTT Client Subscribe packet
     class Subscribe < MQTT::Packet
       # One or more topic filters to subscribe to
+      # For MQTT 5, each element may be [topic, options_hash] instead of [topic, qos_int]
       attr_accessor :topics
 
       # Default attribute values
@@ -751,13 +911,17 @@ module MQTT
       # The topics parameter should be one of the following:
       # * String: subscribe to one topic with QoS 0
       # * Array: subscribe to multiple topics with QoS 0
-      # * Hash: subscribe to multiple topics where the key is the topic and the value is the QoS level
+      # * Hash: subscribe to multiple topics where the key is the topic and the value is
+      #         either an integer QoS or (MQTT 5) a Hash of subscription options:
+      #           { qos: 1, no_local: false, retain_as_published: false, retain_handling: 0 }
       #
       # For example:
       #   packet.topics = 'a/b'
       #   packet.topics = ['a/b', 'c/d']
       #   packet.topics = [['a/b',0], ['c/d',1]]
       #   packet.topics = {'a/b' => 0, 'c/d' => 1}
+      #   # MQTT 5 with full options:
+      #   packet.topics = {'a/b' => { qos: 1, no_local: true }}
       #
       def topics=(value)
         # Get input into a consistent state
@@ -767,18 +931,17 @@ module MQTT
         until input.empty?
           item = input.shift
           if item.is_a?(Hash)
-            # Convert hash into an ordered array of arrays
-            @topics += item.sort
+            item.each do |topic, opts|
+              @topics << [topic.to_s, normalise_subscription_opts(opts)]
+            end
           elsif item.is_a?(String)
-            # Peek at the next item in the array, and remove it if it is an integer
-            if input.first.is_a?(Integer)
-              qos = input.shift
-              @topics << [item, qos]
+            if input.first.is_a?(Integer) || input.first.is_a?(Hash)
+              opts = input.shift
+              @topics << [item, normalise_subscription_opts(opts)]
             else
               @topics << [item, 0]
             end
           else
-            # Meh?
             raise "Invalid topics input: #{value.inspect}"
           end
         end
@@ -789,9 +952,10 @@ module MQTT
       def encode_body
         raise 'no topics given when serialising packet' if @topics.empty?
         body = encode_short(@id)
+        body += encode_properties if v5?
         topics.each do |item|
           body += encode_string(item[0])
-          body += encode_bytes(item[1])
+          body += encode_bytes(subscription_options_byte(item[1]))
         end
         body
       end
@@ -800,11 +964,12 @@ module MQTT
       def parse_body(buffer)
         super(buffer)
         @id = shift_short(buffer)
+        @properties = decode_properties(buffer) if v5?
         @topics = []
         while buffer.bytesize > 0
           topic_name = shift_string(buffer)
-          topic_qos = shift_byte(buffer)
-          @topics << [topic_name, topic_qos]
+          opts_byte = shift_byte(buffer)
+          @topics << [topic_name, parse_subscription_options(opts_byte)]
         end
       end
 
@@ -819,15 +984,67 @@ module MQTT
       def inspect
         _str = "\#<#{self.class}: 0x%2.2X, %s>" % [
           id,
-          topics.map { |t| "'#{t[0]}':#{t[1]}" }.join(', ')
+          topics.map { |t| "'#{t[0]}':#{t[1].inspect}" }.join(', ')
         ]
+      end
+
+      private
+
+      # Normalise subscription options to an integer (v3) or Hash (v5)
+      def normalise_subscription_opts(opts)
+        return opts.to_i if opts.is_a?(Integer)
+        return opts if opts.is_a?(Hash)
+        opts.to_i
+      end
+
+      # Encode subscription options to a single byte
+      # v3: just QoS (0-2) as integer
+      # v5: Hash with :qos, :no_local, :retain_as_published, :retain_handling
+      def subscription_options_byte(opts)
+        if opts.is_a?(Hash)
+          byte = (opts[:qos] || 0) & 0x03
+          byte |= 0x04 if opts[:no_local]
+          byte |= 0x08 if opts[:retain_as_published]
+          byte |= ((opts[:retain_handling] || 0) & 0x03) << 4
+          byte
+        else
+          opts.to_i & 0x03
+        end
+      end
+
+      # Parse subscription options byte into an integer (v3) or Hash (v5)
+      def parse_subscription_options(byte)
+        return byte & 0x03 unless v5?
+
+        {
+          qos: byte & 0x03,
+          no_local: (byte & 0x04) != 0,
+          retain_as_published: (byte & 0x08) != 0,
+          retain_handling: (byte >> 4) & 0x03
+        }
       end
     end
 
     # Class representing an MQTT Subscribe Acknowledgment packet
     class Suback < MQTT::Packet
-      # An array of return codes, ordered by the topics that were subscribed to
+      # An array of return codes / reason codes, ordered by the topics that were subscribed to
       attr_accessor :return_codes
+
+      # MQTT 5 reason codes for SUBACK
+      REASON_CODES = {
+        0x00 => 'Granted QoS 0',
+        0x01 => 'Granted QoS 1',
+        0x02 => 'Granted QoS 2',
+        0x80 => 'Unspecified error',
+        0x83 => 'Implementation specific error',
+        0x87 => 'Not authorized',
+        0x8F => 'Topic filter invalid',
+        0x91 => 'Packet identifier in use',
+        0x97 => 'Quota exceeded',
+        0x9E => 'Shared subscriptions not supported',
+        0xA1 => 'Subscription identifiers not supported',
+        0xA2 => 'Wildcard subscriptions not supported'
+      }.freeze
 
       # Default attribute values
       ATTR_DEFAULTS = {
@@ -839,8 +1056,8 @@ module MQTT
         super(ATTR_DEFAULTS.merge(args))
       end
 
-      # Set the granted QoS value for each of the topics that were subscribed to
-      # Can either be an integer or an array or integers.
+      # Set the granted QoS / reason code for each of the topics that were subscribed to
+      # Can either be an integer or an array of integers.
       def return_codes=(value)
         if value.is_a?(Array)
           @return_codes = value
@@ -857,7 +1074,8 @@ module MQTT
           raise 'no granted QoS given when serialising packet'
         end
         body = encode_short(@id)
-        return_codes.each { |qos| body += encode_bytes(qos) }
+        body += encode_properties if v5?
+        return_codes.each { |rc| body += encode_bytes(rc) }
         body
       end
 
@@ -865,6 +1083,7 @@ module MQTT
       def parse_body(buffer)
         super(buffer)
         @id = shift_short(buffer)
+        @properties = decode_properties(buffer) if v5?
         @return_codes << shift_byte(buffer) while buffer.bytesize > 0
       end
 
@@ -911,6 +1130,7 @@ module MQTT
       def encode_body
         raise 'no topics given when serialising packet' if @topics.empty?
         body = encode_short(@id)
+        body += encode_properties if v5?
         topics.each { |topic| body += encode_string(topic) }
         body
       end
@@ -919,6 +1139,7 @@ module MQTT
       def parse_body(buffer)
         super(buffer)
         @id = shift_short(buffer)
+        @properties = decode_properties(buffer) if v5?
         @topics << shift_string(buffer) while buffer.bytesize > 0
       end
 
@@ -940,23 +1161,56 @@ module MQTT
 
     # Class representing an MQTT Unsubscribe Acknowledgment packet
     class Unsuback < MQTT::Packet
+      # MQTT 5: reason codes per unsubscribed topic
+      attr_accessor :reason_codes
+
+      # MQTT 5 reason codes for UNSUBACK
+      REASON_CODES = {
+        0x00 => 'Success',
+        0x11 => 'No subscription found',
+        0x80 => 'Unspecified error',
+        0x83 => 'Implementation specific error',
+        0x87 => 'Not authorized',
+        0x8F => 'Topic filter invalid',
+        0x91 => 'Packet identifier in use'
+      }.freeze
+
+      # Default attribute values
+      ATTR_DEFAULTS = {
+        :reason_codes => []
+      }
+
       # Create a new Unsubscribe Acknowledgment packet
       def initialize(args = {})
-        super(args)
+        super(ATTR_DEFAULTS.merge(args))
+      end
+
+      def reason_codes=(value)
+        @reason_codes = value.is_a?(Array) ? value : [value]
       end
 
       # Get serialisation of packet's body
       def encode_body
-        encode_short(@id)
+        body = encode_short(@id)
+        if v5?
+          body += encode_properties
+          @reason_codes.each { |rc| body += encode_bytes(rc) }
+        end
+        body
       end
 
       # Parse the body (variable header and payload) of a packet
       def parse_body(buffer)
         super(buffer)
         @id = shift_short(buffer)
-
-        return if buffer.empty?
-        raise ProtocolException, 'Extra bytes at end of Unsubscribe Acknowledgment packet'
+        if v5?
+          @properties = decode_properties(buffer)
+          @reason_codes = []
+          @reason_codes << shift_byte(buffer) while buffer.bytesize > 0
+        else
+          return if buffer.empty?
+          raise ProtocolException, 'Extra bytes at end of Unsubscribe Acknowledgment packet'
+        end
       end
 
       # Returns a human readable string, summarising the properties of the packet
@@ -999,17 +1253,137 @@ module MQTT
 
     # Class representing an MQTT Client Disconnect packet
     class Disconnect < MQTT::Packet
+      # MQTT 5: reason code for the disconnect
+      attr_accessor :reason_code
+
+      # MQTT 5 reason codes for DISCONNECT
+      REASON_CODES = {
+        0x00 => 'Normal disconnection',
+        0x04 => 'Disconnect with will message',
+        0x80 => 'Unspecified error',
+        0x81 => 'Malformed packet',
+        0x82 => 'Protocol error',
+        0x83 => 'Implementation specific error',
+        0x87 => 'Not authorized',
+        0x89 => 'Server busy',
+        0x8B => 'Server shutting down',
+        0x8D => 'Keep alive timeout',
+        0x8E => 'Session taken over',
+        0x8F => 'Topic filter invalid',
+        0x90 => 'Topic name invalid',
+        0x93 => 'Receive maximum exceeded',
+        0x94 => 'Topic alias invalid',
+        0x95 => 'Packet too large',
+        0x96 => 'Message rate too high',
+        0x97 => 'Quota exceeded',
+        0x98 => 'Administrative action',
+        0x99 => 'Payload format invalid',
+        0x9A => 'Retain not supported',
+        0x9B => 'QoS not supported',
+        0x9C => 'Use another server',
+        0x9D => 'Server moved',
+        0x9E => 'Shared subscriptions not supported',
+        0x9F => 'Connection rate exceeded',
+        0xA0 => 'Maximum connect time',
+        0xA1 => 'Subscription identifiers not supported',
+        0xA2 => 'Wildcard subscriptions not supported'
+      }.freeze
+
+      # Default attribute values
+      ATTR_DEFAULTS = { :reason_code => 0x00 }
+
       # Create a new Client Disconnect packet
       def initialize(args = {})
-        super(args)
+        super(ATTR_DEFAULTS.merge(args))
       end
 
-      # Check the body
+      # Get serialisation of packet's body
+      def encode_body
+        if v5?
+          # Reason code + properties MAY be omitted if reason_code == 0x00 and no properties
+          if @reason_code.to_i != 0x00 || !(@properties.nil? || @properties.empty?)
+            encode_bytes(@reason_code.to_i) + encode_properties
+          else
+            ''
+          end
+        else
+          ''
+        end
+      end
+
+      # Parse the body (variable header and payload) of a packet
       def parse_body(buffer)
         super(buffer)
+        if v5?
+          if buffer.empty?
+            @reason_code = 0x00
+            @properties = {}
+          else
+            @reason_code = shift_byte(buffer)
+            @properties = decode_properties(buffer)
+          end
+        else
+          return if buffer.empty?
+          raise ProtocolException, 'Extra bytes at end of Disconnect packet'
+        end
+      end
 
-        return if buffer.empty?
-        raise ProtocolException, 'Extra bytes at end of Disconnect packet'
+      # Returns a human readable string, summarising the properties of the packet
+      def inspect
+        if v5?
+          "\#<#{self.class}: rc=0x%2.2X>" % @reason_code.to_i
+        else
+          "\#<#{self.class}>"
+        end
+      end
+    end
+
+    # Class representing an MQTT 5 Authentication packet (type 0x0F)
+    # Not valid in MQTT 3.x
+    class Auth < MQTT::Packet
+      # Reason code for the AUTH packet
+      attr_accessor :reason_code
+
+      # AUTH reason codes
+      REASON_CODES = {
+        0x00 => 'Success',
+        0x18 => 'Continue authentication',
+        0x19 => 'Re-authenticate'
+      }.freeze
+
+      # Default attribute values
+      ATTR_DEFAULTS = { :reason_code => 0x00 }
+
+      def initialize(args = {})
+        super(ATTR_DEFAULTS.merge(args))
+        raise ArgumentError, 'AUTH packet is only valid for MQTT 5.0' unless version == '5.0'
+      end
+
+      # Get serialisation of packet's body
+      def encode_body
+        # Reason code + properties MAY be omitted if reason_code == 0x00 and no properties
+        if @reason_code.to_i != 0x00 || !(@properties.nil? || @properties.empty?)
+          encode_bytes(@reason_code.to_i) + encode_properties
+        else
+          ''
+        end
+      end
+
+      # Parse the body (variable header and payload) of a packet
+      def parse_body(buffer)
+        super(buffer)
+        if buffer.empty?
+          @reason_code = 0x00
+          @properties = {}
+        else
+          @reason_code = shift_byte(buffer)
+          @properties = decode_properties(buffer)
+        end
+      end
+
+      # Returns a human readable string, summarising the properties of the packet
+      def inspect
+        "\#<#{self.class}: rc=0x%2.2X>" % @reason_code.to_i
       end
     end
 
@@ -1044,6 +1418,6 @@ module MQTT
     MQTT::Packet::Pingreq,
     MQTT::Packet::Pingresp,
     MQTT::Packet::Disconnect,
-    nil
+    MQTT::Packet::Auth
   ]
 end
