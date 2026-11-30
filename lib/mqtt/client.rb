@@ -664,9 +664,9 @@ module MQTT
     # Also sends keep-alive ping packets.
     def receive_packet
       # Poll socket - is there data waiting?
-      result = IO.select([@socket], [], [], SELECT_TIMEOUT)
+      readable = packet_readable?
       handle_timeouts
-      unless result.nil?
+      if readable
         # Yes - read in the packet (pass version so MQTT 5 packets decode correctly)
         packet = MQTT::Packet.read(@socket, version: @version)
         handle_packet packet
@@ -680,6 +680,27 @@ module MQTT
         handle_close
       end
       Thread.current[:parent].raise(exp)
+    end
+
+    def packet_readable?
+      return IO.select([@socket], [], [], SELECT_TIMEOUT) unless @socket.is_a?(OpenSSL::SSL::SSLSocket)
+
+      # OpenSSL and Ruby's buffering layer may already hold several MQTT
+      # packets after one TLS read. Only poll TCP when SSL needs more data.
+      byte = @socket.read_nonblock(1, :exception => false)
+      case byte
+      when :wait_readable
+        IO.select([@socket], [], [], SELECT_TIMEOUT)
+        false
+      when :wait_writable
+        IO.select([], [@socket], [], SELECT_TIMEOUT)
+        false
+      when nil
+        raise MQTT::ProtocolException, 'Failed to read byte from socket'
+      else
+        @socket.ungetc(byte)
+        true
+      end
     end
 
     def wait_for_puback(id)
